@@ -11,6 +11,13 @@ import model_sections as S
 import tokenizer
 
 
+class _TextStub:
+    """The text-model facts DrafterGeometry checks the drafter against, from the GGUF's kv."""
+
+    def __init__(self, h, vocab, layers):
+        self.text = {"hidden_size": h, "vocab_size": vocab, "num_hidden_layers": layers}
+
+
 def split_half_rows(part, rows):
     """GGML pairs adjacent dimensions. Basalt pairs the two halves of each head."""
     path, offset, size = part
@@ -125,8 +132,9 @@ def verify(path, table, parts, kv, files):
 
 def build(a):
     if (len(a.gguf) != 1 or a.mmproj or a.sections_from or a.checkpoint or a.nvfp4 or a.head or a.mtp_source
-            or a.dspark or a.dflash2 or a.draft_vocab or a.mtp_dense or a.hf_dir or (a.verify and a.dry_run)):
-        raise ValueError("expected a single Muse Glimmer IQ3 GGUF and optional --drafter GGUF")
+            or a.dspark or a.dflash2 or a.draft_vocab or a.mtp_dense or a.hf_dir or (a.verify and a.dry_run)
+            or (a.drafter and getattr(a, "drafter_dir", None))):
+        raise ValueError("expected a single Muse Glimmer IQ3 GGUF and optional --drafter GGUF or --drafter-dir")
     src = GGUFFile(a.gguf[0])
     if src.metadata["general.architecture"] != "muse-glimmer":
         raise ValueError("expected a muse-glimmer GGUF")
@@ -213,6 +221,23 @@ def build(a):
             key = aliases.get(t.name, t.name).replace("ffn_norm.", "post_attention_norm.")
             key = key.replace("_conv_proj.weight", "_conv.weight").replace("_conv_base", "_conv.base")
             add("dflash." + key, t.type_id, t.shape, part)
+    elif getattr(a, "drafter_dir", None):
+        # The NVFP4 assistant release's DFlash 2 drafter (safetensors) as dflash.* tensors, the same
+        # checkpoint_museglimmer_drafter.py plan the safetensors pack path writes; only the drafter items,
+        # materialized into parts here.
+        import checkpoint_museglimmer as M
+        import checkpoint_museglimmer_drafter as D
+        dck = M.Checkpoint(a.drafter_dir, single=True)
+        plan = object.__new__(M.Plan)   # bare: no text plan, only D.add's drafter items
+        plan.items = []
+        plan.ck = _TextStub(h, kv["museglimmer.vocab_size"], kv["museglimmer.block_count"])
+        D.add(plan, dck)
+        kv.update(D.kv(plan.dg))
+        for item in plan.items:
+            part = plan.tensor_bytes(item)
+            if isinstance(part, bytes):
+                part = Stream(len(part), iter([part]))
+            add(item[0], M.TYPE_ID[item[1]], item[2], part)
     if a.dry_run:
         print(f"payload: {sum(t['bytes'] for t in table.values()) / 2**30:.3f} GiB")
         return
@@ -222,7 +247,7 @@ def build(a):
             verify(a.verify, table, parts, kv, (Path(tmp) / "tokenizer").iterdir())
         return
     out = Path(a.out)
-    if out.resolve() in {Path(p).resolve() for p in [*a.gguf, a.drafter] if p}:
+    if out.resolve() in {Path(p).resolve() for p in [*a.gguf, a.drafter, getattr(a, "drafter_dir", None)] if p}:
         raise ValueError("output must be different from input")
     partial, w = S.stage_pack(out)
     try:
