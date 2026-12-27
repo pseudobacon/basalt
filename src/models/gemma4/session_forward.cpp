@@ -4,6 +4,7 @@
 #include "basalt/kernels/fitq2_dense.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/device_take.hpp"
 
 namespace basalt::models::gemma4 {
@@ -52,16 +53,16 @@ bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int h
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
+    if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one without memory for its graph
         body(rows, head, keys, logits_, tap_);
         return check(err);
     }
     core::CapturedGraph gr;
-    if (!gr.begin(stream_, err)) return false;
-    body(rows, head, keys, logits_, tap_);
-    if (!gr.end(stream_, err)) return false;
-    if (!gr.launch(stream_, err)) return false;
-    graphs_.emplace(key, std::move(gr));
+    const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { body(rows, head, keys, logits_, tap_); },
+                                                         [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+    if (ran == core::CaptureRun::Failed) return false;
+    if (ran == core::CaptureRun::Captured) graphs_.emplace(key, std::move(gr));
+    else nocapture_.insert(key), note_no_graph();
     return check(err);
 }
 
@@ -172,8 +173,30 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         } else {
             product(w.o, x.tmp, E, rows);
         }
-        // the MLP
+        // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+        FfnEnd fe;
+        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
+        if (g_.moe()) {   // fork routed MoE onto moe_stream_ while stream_ runs the dense MLP concurrently
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(moe_stream_, fork_ev_, 0);
+            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, moe_stream_);
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
+            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, moe_stream_);
+            TierExperts& ex = *m_.experts();
+            const bool off = ex.off_card();
+            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, moe_stream_);
+            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, moe_stream_);
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gelu = true;
+            const int pairs = rows * g_.n_used;
+            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
+                                      x.xq, x.ex_scr, x.ex_rows, moe_stream_);
+            if (off) ex.merge(l, rows, x.ids, x.ex_rows, moe_stream_);
+            cudaEventRecord(join_ev_, moe_stream_);
+            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+        }
         if (w.gate.fitq2_type) {
             bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.xn, stream_);
             bk::fitq2_dense::gemm_f32(w.gate.w, w.gate.fitq2_type, w.gate.rows, E, x.xn, rows, x.g, stream_);
@@ -194,25 +217,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
             product(w.down, x.mlp, E, rows);
         }
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
-        if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
-            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, stream_);
-            bk::RouterArgs ra;
-            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-            TierExperts& ex = *m_.experts();
-            const bool off = ex.off_card();
-            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
-            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-            L.gelu = true;
-            const int pairs = rows * g_.n_used;
-            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
-                                      x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
-            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
-        }
+        if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
         } else {

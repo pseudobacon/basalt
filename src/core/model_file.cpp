@@ -127,6 +127,7 @@ struct JsonParser {
     const char* end;
     const char* begin;
     std::string err;
+    const std::function<bool(const std::string&)>& keep;
     bool strict;
 
     bool fail(const char* what) {
@@ -258,7 +259,7 @@ struct JsonParser {
                 Json child;
                 if (!value(child, depth + 1)) return false;
                 if (strict && v.members.count(key)) return fail("duplicate key");
-                v.members[std::move(key)] = std::move(child);
+                if (depth || !keep || keep(key)) v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -292,8 +293,9 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool strict) {
-    JsonParser ps{text, text + n, text, {}, strict};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err,
+                const std::function<bool(const std::string&)>& keep, bool strict) {
+    JsonParser ps{text, text + n, text, {}, keep, strict};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();

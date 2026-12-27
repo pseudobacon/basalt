@@ -149,7 +149,12 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3R_7";
     case 188:
         return "EXL3R_8";
-    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2 for n >= 24,
+    // 213 + (n - 16) / 2 for n < 24 (appended; 192 .. 212 unchanged)
+    case 213: return "STQ_P1_N16";
+    case 214: return "STQ_P1_N18";
+    case 215: return "STQ_P1_N20";
+    case 216: return "STQ_P1_N22";
     case 192: return "STQ_P1_N24";
     case 193: return "STQ_P1_N26";
     case 194: return "STQ_P1_N28";
@@ -171,23 +176,35 @@ inline const char* ggml_type_name(uint32_t t) {
     case 210: return "STQ_P1_N60";
     case 211: return "STQ_P1_N62";
     case 212: return "STQ_P1_N64";
-    // FITQ 2.0 (kernels/cpu/fitq2_cpu.hpp): 224..239
-    case 224: return "FITQ2_0P5";
-    case 225: return "FITQ2_0P75";
-    case 226: return "FITQ2_1";
-    case 227: return "FITQ2_1P25";
-    case 228: return "FITQ2_1P5";
-    case 229: return "FITQ2_1P75";
-    case 230: return "FITQ2_2";
-    case 231: return "FITQ2_2P5";
-    case 232: return "FITQ2_3";
-    case 233: return "FITQ2_3P5";
-    case 234: return "FITQ2_4";
-    case 235: return "FITQ2_4P5";
-    case 236: return "FITQ2_5";
-    case 237: return "FITQ2_5P5";
-    case 238: return "FITQ2_6";
-    case 239: return "FITQ2_PLAIN8";
+    // STQ-Trellis PAIR1 W18 experts (kernels/cpu/exl3_cpu.hpp): 217 + (n - 44) / 2, n = 44 .. 64
+    case 217: return "STQ_P1_W18_N44";
+    case 218: return "STQ_P1_W18_N46";
+    case 219: return "STQ_P1_W18_N48";
+    case 220: return "STQ_P1_W18_N50";
+    case 221: return "STQ_P1_W18_N52";
+    case 222: return "STQ_P1_W18_N54";
+    case 223: return "STQ_P1_W18_N56";
+    case 224: return "STQ_P1_W18_N58";
+    case 225: return "STQ_P1_W18_N60";
+    case 226: return "STQ_P1_W18_N62";
+    case 227: return "STQ_P1_W18_N64";
+    // FITQ 2.0 (kernels/cpu/fitq2_cpu.hpp): 240..255
+    case 240: return "FITQ2_0P5";
+    case 241: return "FITQ2_0P75";
+    case 242: return "FITQ2_1";
+    case 243: return "FITQ2_1P25";
+    case 244: return "FITQ2_1P5";
+    case 245: return "FITQ2_1P75";
+    case 246: return "FITQ2_2";
+    case 247: return "FITQ2_2P5";
+    case 248: return "FITQ2_3";
+    case 249: return "FITQ2_3P5";
+    case 250: return "FITQ2_4";
+    case 251: return "FITQ2_4P5";
+    case 252: return "FITQ2_5";
+    case 253: return "FITQ2_5P5";
+    case 254: return "FITQ2_6";
+    case 255: return "FITQ2_PLAIN8";
     default:
         return "?";
     }
@@ -317,7 +334,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
-    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
         return true;
@@ -338,6 +355,19 @@ struct TensorInfo {
     }
     const char* type_name() const { return ggml_type_name(type); }
 };
+
+// A tensor's block geometry: its type's, except that an EXL3 n-gram row (types 181 .. 188) is one block of the tensor's
+// own row width ne0, a multiple of 16 and at most 65536: an fp16 scale and ne0 steps of K bits, 2 + ne0 K / 8 bytes.
+inline bool block_geometry(const TensorInfo& t, int& elems, int& bytes) {
+    if (t.type >= 181 && t.type <= 188 && !t.shape.empty()) {
+        const uint64_t ne0 = t.shape[0];
+        if (ne0 == 0 || ne0 % 16 != 0 || ne0 > 65536) return false;
+        elems = (int) ne0;
+        bytes = 2 + (int) (ne0 * (t.type - 180) / 8);
+        return true;
+    }
+    return block_geometry(t.type, elems, bytes);
+}
 
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
@@ -657,7 +687,7 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     if (t.shape.size() == 2 && kernels::cpu::fitq2_supported((int) t.type))
         return kernels::cpu::fitq2_matrix_pack_bytes((int) t.type, (int64_t) t.shape[0], (int64_t) t.shape[1]);
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
