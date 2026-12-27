@@ -24,6 +24,9 @@ namespace {
 
 constexpr int kMaxDenseSlices = 4;
 constexpr int kMaxChunkCols = 8;
+// The 128x128 tile layout's row stride and half width, as exl3_dequant.cuh had them before its rewrite.
+constexpr int kDqRow = kHad + 1;
+constexpr int kDqHalf = kHad / 2;   // outputs a half
 
 size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 

@@ -640,19 +640,6 @@ bool Runtime::batch_round() {
                        (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
             });
     }
-    // A Mistral window reads the leading session's device switch for every row.
-    if (!o.ablate.empty() && n_act > 1) {
-        const size_t count = groups.size();
-        for (size_t j = 0; j < count; ++j) {
-            auto& group = groups[j];
-            const auto mid = std::stable_partition(group.begin(), group.end(),
-                [&](size_t i) { return !bs[(size_t) act[i]].cvec; });
-            if (mid == group.begin() || mid == group.end()) continue;
-            std::vector<size_t> edited(mid, group.end());
-            group.erase(mid, group.end());
-            groups.push_back(std::move(edited));
-        }
-    }
     std::vector<bool> adapted;
     for (const int b : act) adapted.push_back(bs[(size_t) b].active_adapter() != 0);
     part_adapted_groups(groups, adapted);

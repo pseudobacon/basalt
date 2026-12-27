@@ -189,7 +189,7 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
     ~Session() override;
-    void set_control_vector(bool on) override;
+    void set_control_vector(bool on);
     bool init(std::string& err);
 
     // session_decode.cpp

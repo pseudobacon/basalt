@@ -57,7 +57,6 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.attn_scr = f(attn);
         s.hraw = hraw > 0 ? f(hraw) : nullptr;
     }
->>>>>>> refs/rewritten/onto
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {

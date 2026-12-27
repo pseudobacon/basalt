@@ -496,7 +496,6 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
             }
         }
-        }
         Prep p;
         p.q = pq, p.k = pk, p.v = pv, p.ldq = ldq, p.ldk = ldk, p.ldv = ldv, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);

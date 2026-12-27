@@ -44,7 +44,7 @@ std::array<Edit, 40> load_edits(const std::string& path) {
     core::Json root;
     std::string error;
     if (!file.read(header.data(), length) || header.front() != '{' ||
-        !core::parse_json(header.data(), header.size(), root, error, true) || !root.is_object())
+        !core::parse_json(header.data(), header.size(), root, error, {}, true) || !root.is_object())
         throw std::runtime_error("invalid safetensors header: " + error);
 
     std::array<Edit, 40> edits{};
