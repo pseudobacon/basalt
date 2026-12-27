@@ -25,22 +25,22 @@ import model_sections as S  # noqa: E402
 import tokenizer  # noqa: E402
 
 CODE_MAP = {
-    "fq0p5":  (224, "FITQ2_0P5",    2,  4),
-    "fq0p75": (225, "FITQ2_0P75",   3,  6),
-    "fq1":    (226, "FITQ2_1",      4,  8),
-    "fq1p25": (227, "FITQ2_1P25",   5, 10),
-    "fq1p5":  (228, "FITQ2_1P5",    6, 12),
-    "fq1p75": (229, "FITQ2_1P75",   7, 14),
-    "fq2":    (230, "FITQ2_2",      8, 16),
-    "fq2p5":  (231, "FITQ2_2P5",   10, 20),
-    "fq3":    (232, "FITQ2_3",     12, 24),
-    "fq3p5":  (233, "FITQ2_3P5",   14, 28),
-    "fq4":    (234, "FITQ2_4",     16, 32),
-    "fq4p5":  (235, "FITQ2_4P5",   18, 36),
-    "fq5":    (236, "FITQ2_5",     20, 40),
-    "fq5p5":  (237, "FITQ2_5P5",   22, 44),
-    "fq6":    (238, "FITQ2_6",     24, 48),
-    "plain8": (239, "FITQ2_PLAIN8",32, 64),
+    "fq0p5":  (240, "FITQ2_0P5",    2,  4),
+    "fq0p75": (241, "FITQ2_0P75",   3,  6),
+    "fq1":    (242, "FITQ2_1",      4,  8),
+    "fq1p25": (243, "FITQ2_1P25",   5, 10),
+    "fq1p5":  (244, "FITQ2_1P5",    6, 12),
+    "fq1p75": (245, "FITQ2_1P75",   7, 14),
+    "fq2":    (246, "FITQ2_2",      8, 16),
+    "fq2p5":  (247, "FITQ2_2P5",   10, 20),
+    "fq3":    (248, "FITQ2_3",     12, 24),
+    "fq3p5":  (249, "FITQ2_3P5",   14, 28),
+    "fq4":    (250, "FITQ2_4",     16, 32),
+    "fq4p5":  (251, "FITQ2_4P5",   18, 36),
+    "fq5":    (252, "FITQ2_5",     20, 40),
+    "fq5p5":  (253, "FITQ2_5P5",   22, 44),
+    "fq6":    (254, "FITQ2_6",     24, 48),
+    "plain8": (255, "FITQ2_PLAIN8",32, 64),
 }
 
 LAYER_PROJS = [
@@ -244,13 +244,68 @@ def main():
     def add_item(name, tname, tid, shape, nbytes, producer):
         items.append((name, tname, tid, [int(x) for x in shape], int(nbytes), producer))
 
-    print("Quantizing embed_tokens.weight -> NVFP4_PLANES...", flush=True)
-    emb_bytes, emb_gs = quantize_bf16_to_nvfp4_planes(repo.get_pt(cm.TEXT + "embed_tokens.weight"), g.vocab_rows)
+    def _deq_u8(q_t: torch.Tensor, scale_t: torch.Tensor) -> torch.Tensor:
+        qf = q_t.to(torch.float32)
+        if q_t.dtype == torch.uint8:
+            qf = qf - 128.0
+        sf = scale_t.to(torch.float32)
+        while sf.ndim < qf.ndim:
+            sf = sf.unsqueeze(-1)
+        return qf * sf
+
+    def _fwht128_inv(x: torch.Tensor) -> torch.Tensor:
+        V, K = x.shape
+        y = x.view(V, K // 128, 128).clone()
+        h = 1
+        while h < 128:
+            y = y.view(V, K // 128, 128 // (2 * h), 2, h)
+            a = y[..., 0, :]
+            b = y[..., 1, :]
+            y = torch.stack((a + b, a - b), dim=-2)
+            h *= 2
+        return (y.view(V, K) * (1.0 / (128.0 ** 0.5)))
+
+    emb_key = cm.TEXT + "embed_tokens.weight"
+    emb_rec = repo.manifest["tensors"].get(emb_key)
+    if emb_key in repo.wmap:
+        print("Quantizing embed_tokens.weight (BF16) -> NVFP4_PLANES...", flush=True)
+        emb_bytes, emb_gs = quantize_bf16_to_nvfp4_planes(repo.get_pt(emb_key), g.vocab_rows)
+    elif emb_rec and emb_rec.get("kind") == "int8row":
+        print("Decoding + quantizing embed_tokens.weight (int8row) -> NVFP4_PLANES...", flush=True)
+        emb_q = repo.get_pt(emb_rec["parts"]["u8"])
+        emb_s = repo.get_pt(emb_rec["parts"]["scale"])
+        emb_bf16 = torch.empty(emb_q.shape, dtype=torch.bfloat16)
+        for r0 in range(0, emb_q.shape[0], 8192):
+            r1 = min(emb_q.shape[0], r0 + 8192)
+            emb_bf16[r0:r1] = _deq_u8(emb_q[r0:r1], emb_s[r0:r1]).to(torch.bfloat16)
+        emb_bytes, emb_gs = quantize_bf16_to_nvfp4_planes(emb_bf16, g.vocab_rows)
+        del emb_bf16, emb_q, emb_s
+    else:
+        raise KeyError(f"Unsupported embed_tokens format: {emb_rec}")
     add_item("token_embd.weight", "NVFP4_PLANES", 45, [g.h, g.vocab_rows], len(emb_bytes), lambda b=emb_bytes: b)
     add_item("token_embd.scale", "F32", 0, [1], 4, lambda s=emb_gs: np.array([s], dtype="<f4").tobytes())
 
-    print("Quantizing lm_head.weight -> NVFP4_PLANES...", flush=True)
-    head_bytes, head_gs = quantize_bf16_to_nvfp4_planes(repo.get_pt("lm_head.weight"), g.vocab_rows)
+    head_key = "lm_head.weight"
+    head_rec = repo.manifest["tensors"].get(head_key)
+    if head_key in repo.wmap:
+        print("Quantizing lm_head.weight (BF16) -> NVFP4_PLANES...", flush=True)
+        head_bytes, head_gs = quantize_bf16_to_nvfp4_planes(repo.get_pt(head_key), g.vocab_rows)
+    elif head_rec and head_rec.get("kind") == "plain8":
+        print("Decoding + quantizing lm_head.weight (plain8) -> NVFP4_PLANES...", flush=True)
+        head_q = repo.get_pt(head_rec["parts"]["u8"])
+        head_s = repo.get_pt(head_rec["parts"]["s_row"])
+        sign_rec = repo.manifest["tensors"][head_rec["sign_in"]]
+        head_signs = torch.from_numpy(unpack_signs_fp16(repo.get_np(sign_rec["parts"]["bits"]), g.h)).to(torch.float32)
+        head_bf16 = torch.empty(head_q.shape, dtype=torch.bfloat16)
+        for r0 in range(0, head_q.shape[0], 8192):
+            r1 = min(head_q.shape[0], r0 + 8192)
+            w = _deq_u8(head_q[r0:r1], head_s[r0:r1])
+            w = _fwht128_inv(w) * head_signs.unsqueeze(0)
+            head_bf16[r0:r1] = w.to(torch.bfloat16)
+        head_bytes, head_gs = quantize_bf16_to_nvfp4_planes(head_bf16, g.vocab_rows)
+        del head_bf16, head_q, head_s, head_signs
+    else:
+        raise KeyError(f"Unsupported lm_head format: {head_rec}")
     add_item("output.weight", "NVFP4_PLANES", 45, [g.h, g.vocab_rows], len(head_bytes), lambda b=head_bytes: b)
     add_item("output.scale", "F32", 0, [1], 4, lambda s=head_gs: np.array([s], dtype="<f4").tobytes())
 
