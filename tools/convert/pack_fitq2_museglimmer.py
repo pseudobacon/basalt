@@ -167,10 +167,75 @@ class FitqRepo:
         return tid, tname, [expected_K, expected_N], blob
 
 
+class _Fitq2DrafterGeometry:
+    """DrafterGeometry's fields from a FITQ 2.0 drafter checkpoint's config.json (no Model Optimizer check)."""
+    def __init__(self, c, g):
+        if c.get("architectures") != ["DFlash2DraftModel"]:
+            raise SystemExit(f"drafter config: not a DFlash2DraftModel")
+        dc = c.get("dflash_config") or {}
+        self.layers = int(c["num_hidden_layers"])
+        self.h, self.ff, self.vocab = int(c["hidden_size"]), int(c["intermediate_size"]), int(c["vocab_size"])
+        self.n_head, self.n_kv, self.hd = int(c["num_attention_heads"]), int(c["num_key_value_heads"]), int(c["head_dim"])
+        self.eps = float(c["rms_norm_eps"])
+        self.theta = float((c.get("rope_parameters") or {}).get("rope_theta", 10000.0))
+        self.window = int(c["sliding_window"])
+        self.block = int(dc["block_size"])
+        self.mask = int(dc["mask_token_id"])
+        self.targets = [int(t) for t in dc["target_layer_ids"]]
+        self.conv_kernel, self.conv_group = int(dc["conv_kernel_size"]), int(dc["conv_group_size"])
+        self.rank, self.top_k = int(dc["selector_rank"]), int(dc["selector_top_k"])
+        if self.h != g.h or self.vocab != g.n_vocab:
+            raise SystemExit("drafter width or vocabulary differs from the model's")
+
+
+def _bf16_bytes(drepo, src):
+    """An exact BF16 tensor of a FITQ 2.0 drafter checkpoint, as stored."""
+    t = drepo.get_pt(src)
+    if t.dtype != torch.bfloat16:
+        raise SystemExit(f"{src}: expected BF16 exact tensor, got {t.dtype}")
+    return t.detach().view(torch.uint16).numpy().tobytes()
+
+
+def plan_fitq2_drafter(drepo, dg, add_item):
+    """Plan dflash.* items from a FITQ 2.0 drafter checkpoint (fitq drafter output): projections as FITQ2 blobs,
+    norms / conv bases / selector as BF16 exact tensors. fc must be pre-split into fc.{j}.weight [H][H] tensors."""
+    H, FF = dg.h, dg.ff
+    qd, kd = dg.n_head * dg.hd, dg.n_kv * dg.hd
+    dyn = 2 * dg.conv_kernel * (H // dg.conv_group)
+
+    def fitq_item(name, src, N, K):
+        rec = drepo.manifest["tensors"][src]
+        tid, tname, k_x4, _words = CODE_MAP[rec["code"]]
+        nb = (N * K * k_x4) // 32 + 2 * (K + N) + 4 * N
+        add_item(name, tname, tid, [K, N], nb, lambda s=src, n=N, k=K: drepo.pack_fitq2_mat(s, n, k)[3])
+
+    def bf16_item(name, src, shape):
+        add_item(name, "BF16", 30, list(reversed(shape)), int(np.prod(shape)) * 2, lambda s=src: _bf16_bytes(drepo, s))
+
+    for j in range(len(dg.targets)):
+        fitq_item(f"dflash.fc.{j}.weight", f"fc.{j}.weight", H, H)
+    for name, src in D.GLOBAL_BF16.items():
+        shape = {"dflash.selector.hidden.weight": [dg.rank, H], "dflash.selector.pred": [dg.vocab, dg.rank],
+                 "dflash.selector.succ": [dg.vocab, dg.rank]}.get(name, [H])
+        bf16_item(name, src, shape)
+    for l in range(dg.layers):
+        P, b = f"layers.{l}.", f"dflash.blk.{l}."
+        for suf, src in D.LAYER_BF16.items():
+            shape = {"attn_q_norm.weight": [dg.hd], "attn_k_norm.weight": [dg.hd],
+                     "attn_conv.base": [dg.conv_kernel, 2, H], "ffn_conv.base": [dg.conv_kernel, 2, H],
+                     "attn_conv.weight": [dyn, H], "ffn_conv.weight": [dyn, H]}.get(suf, [H])
+            bf16_item(b + suf, P + src, shape)
+        for suf, src in D.FP4.items():
+            N, K = {"attn_q": (qd, H), "attn_k": (kd, H), "attn_v": (kd, H), "attn_output": (H, qd),
+                    "ffn_gate": (FF, H), "ffn_up": (FF, H), "ffn_down": (H, FF)}[suf]
+            fitq_item(b + suf + ".weight", P + src + ".weight", N, K)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fitq2-dir", required=True)
-    ap.add_argument("--drafter", required=True)
+    ap.add_argument("--drafter", default=None)
+    ap.add_argument("--drafter-fitq2-dir", default=None, help="FITQ 2.0 drafter checkpoint (fitq drafter output) instead of the NVFP4 assistant")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default="Muse Glimmer 1.5 30B FITQ2 K6")
     args = ap.parse_args()
@@ -202,7 +267,12 @@ def main():
             self.softcap = float(tc["final_logit_softcapping"])
             self.context = int(tc["max_position_embeddings"])
     g = _FitqGeo(ck)
-    dck = cm.Checkpoint(args.drafter, single=True)
+    if args.drafter_fitq2_dir and args.drafter:
+        raise SystemExit("--drafter and --drafter-fitq2-dir are exclusive")
+    if not args.drafter and not args.drafter_fitq2_dir:
+        raise SystemExit("one of --drafter or --drafter-fitq2-dir is required")
+    dck = cm.Checkpoint(args.drafter, single=True) if args.drafter else None
+    drepo = FitqRepo(pathlib.Path(args.drafter_fitq2_dir)) if args.drafter_fitq2_dir else None
     repo = FitqRepo(src)
 
     # 4. Plan NVFP4 DFlash-2 drafter tensors first via D.add(shim, dck) so we get dg for model_kv
@@ -233,9 +303,12 @@ def main():
             self.add(name + ".scale", "F32", [1], lambda b=bases[0], sck=sck: sck.raw(b + ".weight_scale_2"),
                      "weight_scale_2", [b + ".weight_scale_2" for b in bases])
 
-    shim = _ShimPlan(ck)
-    D.add(shim, dck)
-    dg = shim.dg
+    if drepo is not None:
+        dg = _Fitq2DrafterGeometry(json.loads((pathlib.Path(args.drafter_fitq2_dir) / "config.json").read_text()), g)
+    else:
+        shim = _ShimPlan(ck)
+        D.add(shim, dck)
+        dg = shim.dg
     print(f"Packing Muse-Glimmer FITQ2: L={g.n_layers} E={g.h} F={g.ff} V={g.n_vocab} (pad={g.vocab_rows}) drafter_L={dg.layers}", flush=True)
     cm.V.present = lambda _: False
     kv = cm.model_kv(ck, g, args.name, dg)
@@ -345,12 +418,15 @@ def main():
         for bname, hname in norm_map:
             add_item(f"{lb}{bname}.weight", "BF16", 30, [g.h], g.h * 2, lambda k=f"{hb}{hname}.weight": ck.raw(k))
 
-    for name, tname, ne, prod, _how, _srcs in shim.items:
-        tid = cm.TYPE_ID[tname]
-        nb = cm.Plan.type_bytes(tname, ne)
-        add_item(name, tname, tid, ne, nb, prod)
+    if drepo is not None:
+        plan_fitq2_drafter(drepo, dg, add_item)
+    else:
+        for name, tname, ne, prod, _how, _srcs in shim.items:
+            tid = cm.TYPE_ID[tname]
+            nb = cm.Plan.type_bytes(tname, ne)
+            add_item(name, tname, tid, ne, nb, prod)
 
-    print(f"Total tensors planned: {len(items)} (drafter={len(shim.items)}). Writing {out}...", flush=True)
+    print(f"Total tensors planned: {len(items)} (drafter={'FITQ2' if drepo is not None else len(shim.items)}). Writing {out}...", flush=True)
     partial, w = S.stage_pack(out)
     ok = False
     try:
@@ -387,7 +463,7 @@ def main():
                 "checkpoint": {
                     "dir": src.name,
                     "config_sha256": hashlib.sha256((src / "config.json").read_bytes()).hexdigest(),
-                    "drafter_dir": dck.dir.name,
+                    "drafter_dir": args.drafter_fitq2_dir or dck.dir.name,
                 },
             }
             w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

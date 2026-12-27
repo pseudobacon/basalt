@@ -18,6 +18,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
@@ -66,6 +67,7 @@ struct DraftScratch {
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
+    float *gu = nullptr, *gu_up = nullptr;   ///< FITQ2 SwiGLU gate/up float rows [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
@@ -166,6 +168,7 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    float *gu = nullptr, *gu_up = nullptr;   // a block's pass: the FITQ2 SwiGLU's float gate/up rows
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -176,8 +179,9 @@ struct DraftOps {
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
         return abuf;
     }
-    // Only the down projection asks for act(): its input is already packed by SwiGLU.
-    const void* act(spec::dflash2::Kind, int, const float*, int, int) { return hbuf; }
+    // Only the down projection asks for act(): its input is already packed by SwiGLU; a FITQ2 layer's is the float
+    // SwiGLU rows instead, which its down product reads with gemm_f32.
+    const void* act(spec::dflash2::Kind, int l, const float*, int, int) { return w.layers[(size_t) l].down.fitq2_type ? (const void*) gu : hbuf; }
     void* attn_act() { return abuf; }
     int64_t ld_dyn() const { return 4 * (int64_t) g.n_embd / w.g.conv_group; }
     const void* conv_act(spec::dflash2::Kind, int, const float* x, const float* dyn, const float* base, int R,
@@ -197,6 +201,13 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+            if (m.fitq2_type) {
+                if (k == spec::dflash2::Kind::Down)
+                    basalt::kernels::fitq2_dense::gemm_f32(m.w, m.fitq2_type, m.rows, m.K, static_cast<const float*>(a), R, y, s, 1);
+                else
+                    basalt::kernels::fitq2_dense::gemm_bf16_f32(m.w, m.fitq2_type, m.rows, m.K, static_cast<const uint16_t*>(a), R, y, s, 1);
+                return;
+            }
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -205,6 +216,12 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.q.fitq2_type) {
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.q.w, L.q.fitq2_type, L.q.rows, L.q.K, static_cast<const uint16_t*>(a), R, q, s, 1);
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.k.w, L.k.fitq2_type, L.k.rows, L.k.K, static_cast<const uint16_t*>(a), R, k, s, 1);
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.v.w, L.v.fitq2_type, L.v.rows, L.v.K, static_cast<const uint16_t*>(a), R, v, s, 1);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -216,6 +233,12 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.gate.fitq2_type) {
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.gate.w, L.gate.fitq2_type, L.gate.rows, L.gate.K, static_cast<const uint16_t*>(a), R, gu, s, 1);
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.up.w, L.up.fitq2_type, L.up.rows, L.up.K, static_cast<const uint16_t*>(a), R, gu_up, s, 1);
+            swiglu_f32(gu, gu_up, gu, (int64_t) R * w.g.n_ff, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -228,6 +251,11 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.k.fitq2_type) {
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.k.w, L.k.fitq2_type, L.k.rows, L.k.K, static_cast<const uint16_t*>(a), n, k, s, 1);
+            basalt::kernels::fitq2_dense::gemm_bf16_f32(L.v.w, L.v.fitq2_type, L.v.rows, L.v.K, static_cast<const uint16_t*>(a), n, v, s, 1);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -303,6 +331,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
+    s.gu = f(B * d.n_ff), s.gu_up = f(B * d.n_ff);
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));

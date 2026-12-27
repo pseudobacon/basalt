@@ -17,6 +17,12 @@ namespace {
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
               const wg::Workspace& ws, cudaStream_t s) {
     wg::pack(x, E, E, rows, act, s);
+    if (w.fc[j].fitq2_type) {
+        basalt::kernels::fitq2_dense::gemm_bf16_f32(w.fc[j].w, w.fc[j].fitq2_type, E, E, static_cast<const uint16_t*>(act), rows,
+                                       j == 0 ? dacc : tmp, s, 1);
+        if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
+        return;
+    }
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = E;
