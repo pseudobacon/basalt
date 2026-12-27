@@ -5,7 +5,7 @@
 // Basalt expert blob contract (output-major `[N/16, K/16, words_u32]`, plain8 tiled `[N/16, K/16, 16_n, 16_k]`):
 //   [trellis_w1 (I x L) | trellis_w2 (L x I) | suh1 fp16[L] | svh1 fp16[I] | srow1 fp32[I] |
 //    suh2 fp16[I] | svh2 fp16[L] | srow2 fp32[L]]
-// Basalt type IDs for FITQ 2.0: `kFitq2TypeBase + code_idx` (`224..239`, disjoint from EXL3 162..176 and STQ 192..212).
+// Basalt type IDs for FITQ 2.0: `kFitq2TypeBase + code_idx` (`240..255`, disjoint from EXL3 162..176 and STQ 217..227).
 
 #include "fitq2_swar.h"
 
@@ -30,7 +30,7 @@ namespace basalt_fitq2 {
 #endif
 
 inline constexpr int kNumCodes = 16;
-inline constexpr int kFitq2TypeBase = 224;  // 224..239 -> fitq2::kCodeTable[0..15]
+inline constexpr int kFitq2TypeBase = 240;  // 240..255 -> fitq2::kCodeTable[0..15]
 inline constexpr float kHadScale = 0.08838834764831844156f;  // 1 / sqrt(128)
 
 BASALT_FITQ2_HD static inline constexpr bool fitq2_supported(int type_id) noexcept {
@@ -78,8 +78,8 @@ BASALT_FITQ2_HD static inline uint64_t fitq2_gateless_blob_bytes(int up_type, in
 struct Fitq2GatelessDesc {
     uint32_t tail_off = 0;   ///< byte offset of [suh1, svh1, srow1, suh2, svh2, srow2]
     uint32_t down_off = 0;   ///< byte offset of trellis_w2
-    uint16_t up_type = 0;    ///< Basalt type ID (224..239)
-    uint16_t down_type = 0;  ///< Basalt type ID (224..239)
+    uint16_t up_type = 0;    ///< Basalt type ID (240..255)
+    uint16_t down_type = 0;  ///< Basalt type ID (240..255)
 };
 
 BASALT_FITQ2_HD static inline Fitq2GatelessDesc make_gateless_desc(int up_type, int down_type,

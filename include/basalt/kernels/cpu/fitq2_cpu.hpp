@@ -7,7 +7,7 @@
 
 namespace basalt::kernels::cpu {
 
-inline constexpr int kFitq2TypeBase = 224;
+inline constexpr int kFitq2TypeBase = 240;
 inline constexpr int kFitq2TypeLast = kFitq2TypeBase + 15;
 
 inline constexpr bool fitq2_supported(int type) noexcept {
