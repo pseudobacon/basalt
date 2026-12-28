@@ -12,17 +12,21 @@
 namespace basalt::kernels {
 namespace {
 
-template<int MT, bool Wide = false> struct M2sCfg {
+// COLS is the activation columns per pass: one n8 mma pair per half (COLS / 8 halves, each reusing the decoded
+// weight fragments). COLS = 16 needs STAGES = 2 (the ring would exceed 48 KB at 3).
+template<int MT, bool Wide = false, int COLS = 8> struct M2sCfg {
     static constexpr int R = 16 * MT;                              // rows per block
-    static constexpr int STAGES = MT == 1 ? 5 : 3;
+    static constexpr int STAGES = MT == 1 ? 5 : (COLS == 16 ? 2 : 3);
     static constexpr int Seg = 2 * sizeof(block_iq2_s);            // two 256-value blocks per row
     static constexpr int Pitch = Wide ? (Seg + 12 + 15) / 16 * 16 : Seg;
     static constexpr int WBYTES = R * Pitch;                       // weight bytes of a slot
-    static constexpr int SLOT = WBYTES + kGmCols * kM3ColWords * 4;
+    static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
     static constexpr int SMEM = RING + 1024 * sizeof(uint64_t);    // and the grid (1024 uint64)
 };
 static_assert(M2sCfg<2, true>::SMEM <= 48 * 1024 && M2sCfg<2>::SMEM <= 48 * 1024, "static shared memory");
+static_assert(M2sCfg<2, true, 16>::SMEM <= 48 * 1024, "the 16-column ring");
+static_assert(16 * M2sCfg<2, true, 16>::R * 9 * 4 <= M2sCfg<2, true, 16>::RING, "the 16-column partial sums");
 static_assert(M2sCfg<1>::SMEM <= 48 * 1024, "static shared memory");
 static_assert(sizeof(block_iq2_s) == 82, "the block this stages");
 
@@ -54,61 +58,68 @@ __device__ __forceinline__ uint32_t iq2s_decode4(const uint8_t* bp, int ib, int 
     return __vsub4(gv ^ signs, signs);   // per byte: negate where the sign bit is set
 }
 // One slot for warp w: blocks 2c and 2c + 1, sub-block w of each, i.e. the lanes L = w + 8 (kbx % 4)
-// held in acc[.][IIB + s] (IIB = 2 (c & 1)).  C fragment q: row 16 mt + g (q < 2) or + 8, column 2 t + (q & 1).
-template<int MT, bool Wide, int IIB>
-__device__ __forceinline__ void m2s_slot(float (&acc)[MT][4][4], const uint8_t* slot, const uint64_t* s_grid,
-                                         int ncols, int w, int g, int t, int c, int rb) {
-    using C = M2sCfg<MT, Wide>;
+// held in acc[.][half][IIB + s] (IIB = 2 (c & 1)).  C fragment q: row 16 mt + g (q < 2) or + 8, column
+// half * 8 + 2 t + (q & 1).  COLS = 16 decodes the weight once per (mt, h) and runs a second mma pair for the
+// columns 8 .. 15.
+template<int MT, bool Wide, int COLS, int IIB>
+__device__ __forceinline__ void m2s_slot(float (&acc)[MT][COLS / 8][4][4], const uint8_t* slot,
+                                         const uint64_t* s_grid, int ncols, int w, int g, int t, int c, int rb) {
+    using C = M2sCfg<MT, Wide, COLS>;
     const uint32_t* sx = (const uint32_t*) (slot + C::WBYTES);
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int k = 8 * s + w;   // the slot's q8_1 block
-        uint32_t b0 = 0, b1 = 0;
-        if (g < ncols) {
-            const uint32_t* xp = sx + g * kM3ColWords + 9 * k;
-            b0 = xp[1 + t];   // the first 16 K values: codes 4t..4t+3
-            b1 = xp[5 + t];   // the last 16: codes 16+4t..19+4t
-        }
-        const float d8a = 2 * t < ncols ? __low2float(*(const half2*) (sx + (2 * t) * kM3ColWords + 9 * k)) : 0.0f;
-        const float d8b =
-            2 * t + 1 < ncols ? __low2float(*(const half2*) (sx + (2 * t + 1) * kM3ColWords + 9 * k)) : 0.0f;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            uint32_t a0[2], a1[2];   // the two halves' A fragments: [0] row g, [1] row g + 8
-            float dw[2];
-            int ls0[2], ls1[2];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int pad = Wide ? (g * rb + c * C::Seg) & 15 : 0;
-                const uint8_t* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + pad + (C::Seg / 2) * s;
-                dw[h] = __half2float(*(const __half*) bp);
-                const uint8_t sc = bp[74 + w];
-                ls0[h] = sc & 0x0F;
-                ls1[h] = sc >> 4;
-                a0[h] = iq2s_decode4(bp, w, t, 0, s_grid);
-                a1[h] = iq2s_decode4(bp, w, t, 1, s_grid);
+        for (int half = 0; half < COLS / 8; ++half) {
+            const int cg = half * 8 + g;   // this half's column group
+            uint32_t b0 = 0, b1 = 0;
+            if (cg < ncols) {
+                const uint32_t* xp = sx + cg * kM3ColWords + 9 * k;
+                b0 = xp[1 + t];   // the first 16 K values: codes 4t..4t+3
+                b1 = xp[5 + t];   // the last 16: codes 16+4t..19+4t
             }
-            int si0[4], si1[4];
-            gm_mma16_s(si0, a0, b0);
-            gm_mma16_s(si1, a1, b1);
+            const int c0 = half * 8 + 2 * t;
+            const float d8a = c0 < ncols ? __low2float(*(const half2*) (sx + c0 * kM3ColWords + 9 * k)) : 0.0f;
+            const float d8b =
+                c0 + 1 < ncols ? __low2float(*(const half2*) (sx + (c0 + 1) * kM3ColWords + 9 * k)) : 0.0f;
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {   // SplitLs2::apply's combine on the two halves' dots
-                const int sumi = (si0[q] * ls0[q >> 1] + si1[q] * ls1[q >> 1] + (si0[q] + si1[q]) / 2) / 4;
-                const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
-                acc[mt][IIB + s][q] += d * sumi;
+            for (int mt = 0; mt < MT; ++mt) {
+                uint32_t a0[2], a1[2];   // the two halves' A fragments: [0] row g, [1] row g + 8
+                float dw[2];
+                int ls0[2], ls1[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int pad = Wide ? (g * rb + c * C::Seg) & 15 : 0;
+                    const uint8_t* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + pad + (C::Seg / 2) * s;
+                    dw[h] = __half2float(*(const __half*) bp);
+                    const uint8_t sc = bp[74 + w];
+                    ls0[h] = sc & 0x0F;
+                    ls1[h] = sc >> 4;
+                    a0[h] = iq2s_decode4(bp, w, t, 0, s_grid);
+                    a1[h] = iq2s_decode4(bp, w, t, 1, s_grid);
+                }
+                int si0[4], si1[4];
+                gm_mma16_s(si0, a0, b0);
+                gm_mma16_s(si1, a1, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {   // SplitLs2::apply's combine on the two halves' dots
+                    const int sumi = (si0[q] * ls0[q >> 1] + si1[q] * ls1[q >> 1] + (si0[q] + si1[q]) / 2) / 4;
+                    const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
+                    acc[mt][half][IIB + s][q] += d * sumi;
+                }
             }
         }
     }
 }
 #endif
 
-template<int MT, bool Wide = false>
+template<int MT, bool Wide = false, int COLS = 8>
 __global__ void __launch_bounds__(256, 2) mmvq_iq2s_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                 const block_q8_1* __restrict__ X,
                                                                 float* __restrict__ y, int n_in, int n_out,
                                                                 int ncols, int ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = M2sCfg<MT, Wide>;
+    using C = M2sCfg<MT, Wide, COLS>;
     __shared__ __align__(16) uint8_t s_m2[C::SMEM];
     uint64_t* s_grid = (uint64_t*) (s_m2 + C::RING);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -176,13 +187,15 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq2s_mma_kernel(const uint8_t* __
         if (c < nch) issue_x(c);
         gm_commit();
     }
-    float acc[MT][4][4];
+    float acc[MT][COLS / 8][4][4];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int half = 0; half < COLS / 8; ++half)
 #pragma unroll
-            for (int q = 0; q < 4; ++q) acc[mt][i][q] = 0.0f;
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[mt][half][i][q] = 0.0f;
     for (int c = 0; c < nch; ++c) {
         gm_wait<C::STAGES - 2>();   // slot c is here (this thread's copies) ...
         __syncthreads();            // ... and everyone's; slot (c - 1) % STAGES is free again
@@ -192,8 +205,8 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq2s_mma_kernel(const uint8_t* __
         }
         gm_commit();
         const uint8_t* slot = s_m2 + (c % C::STAGES) * C::SLOT;
-        if (c & 1) m2s_slot<MT, Wide, 2>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
-        else m2s_slot<MT, Wide, 0>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
+        if (c & 1) m2s_slot<MT, Wide, COLS, 2>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
+        else m2s_slot<MT, Wide, COLS, 0>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
     }
     gm_wait<0>();
     __syncthreads();
@@ -201,20 +214,26 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq2s_mma_kernel(const uint8_t* __
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {   // the butterfly's steps 16 (L and L + 16) and 8
-            const int row = 16 * mt + 8 * (q >> 1) + g, col = 2 * t + (q & 1);
-            const float lo = acc[mt][0][q] + acc[mt][2][q];
-            const float hi = acc[mt][1][q] + acc[mt][3][q];
-            s_part[(col * C::R + row) * 9 + w] = lo + hi;
-        }
+        for (int half = 0; half < COLS / 8; ++half)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {   // the butterfly's steps 16 (L and L + 16) and 8
+                const int row = 16 * mt + 8 * (q >> 1) + g, col = half * 8 + 2 * t + (q & 1);
+                const float lo = acc[mt][half][0][q] + acc[mt][half][2][q];
+                const float hi = acc[mt][half][1][q] + acc[mt][half][3][q];
+                s_part[(col * C::R + row) * 9 + w] = lo + hi;
+            }
     __syncthreads();
     {   // steps 4, 2 and 1: lanes 0..7 -> 0..3 -> 0..1 -> 0
-        const int row = tid % C::R, col = tid / C::R;
-        if (col < ncols && row0 + row < n_out) {
-            const float* p = s_part + (col * C::R + row) * 9;
-            const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
-            const float d0 = c0 + c2, d1 = c1 + c3;
-            y[(size_t) col * ld + row0 + row] = d0 + d1;
+        const int row = tid % C::R;
+#pragma unroll
+        for (int half = 0; half < COLS / 8; ++half) {
+            const int col = half * 8 + tid / C::R;
+            if (col < ncols && row0 + row < n_out) {
+                const float* p = s_part + (col * C::R + row) * 9;
+                const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
+                const float d0 = c0 + c2, d1 = c1 + c3;
+                y[(size_t) col * ld + row0 + row] = d0 + d1;
+            }
         }
     }
 #elif defined(__CUDA_ARCH__)

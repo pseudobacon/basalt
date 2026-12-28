@@ -243,25 +243,34 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
 // A block owns 16 MT consecutive rows and walks K two blocks at a time; a ring slot holds those
 // and the columns' sixteen q8_1 blocks, cp.async'd STAGES - 1 slots ahead.
 constexpr int kM3ColWords = 148;   // a staged column: sixteen 9-word q8_1 blocks, padded (conflict-free B loads)
-template<int MT, bool Wide = false, int TY = 21> struct M3Cfg {
+// COLS is the activation columns per pass: one n8 mma per half (COLS / 8 halves, each reusing the decoded weight
+// fragment). COLS = 16 needs STAGES = 2 (the ring would exceed 48 KB at 3).
+template<int MT, bool Wide = false, int TY = 21, int COLS = 8> struct M3Cfg {
     static constexpr int R = 16 * MT;                              // rows per block
-    static constexpr int STAGES = MT == 1 ? 5 : 3;
+    static constexpr int STAGES = MT == 1 ? 5 : 2;   // COLS = 8 also uses 2, so three blocks fit per SM
+                                                     // under __launch_bounds__(256, 3) (its ring is ~25-27 KB,
+                                                     // under the 34 KB/block ceiling for 3 blocks on sm_120;
+                                                     // COLS = 16's 37.4 KB ring does not fit, so it stays at 2)
     static_assert(TY == 21 || TY == 18);
+    static_assert(COLS == 8 || COLS == 16);
     static constexpr int Seg = TY == 21 ? 2 * sizeof(block_iq3_s) : kGmSeg;
     // Sixteen-byte copies include up to 12 leading bytes and stop at the row's segment end.
     static constexpr int Pitch = Wide ? (Seg + 12 + 15) / 16 * 16 : Seg;
     static constexpr int WBYTES = R * Pitch;                      // weight bytes of a slot
-    static constexpr int SLOT = WBYTES + kGmCols * kM3ColWords * 4;
+    static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
     static constexpr int SMEM = RING + (TY == 21 ? 512 : 256) * 4;                    // and the grid
 };
 static_assert(M3Cfg<2, true>::SMEM <= 48 * 1024 && M3Cfg<2, true, 18>::SMEM <= 48 * 1024);
+static_assert(M3Cfg<2, true, 21, 16>::SMEM <= 48 * 1024, "the 16-column IQ3_S ring");
 static_assert(sizeof(block_iq3_s) == 110 && sizeof(block_q8_1) == 36, "the blocks this stages");
 static_assert(M3Cfg<1>::SMEM <= 48 * 1024 && M3Cfg<2>::SMEM <= 48 * 1024, "static shared memory");
 static_assert(M3Cfg<1>::SLOT % 16 == 0 && M3Cfg<2>::SLOT % 16 == 0 && M3Cfg<1>::WBYTES % 16 == 0 &&
               M3Cfg<2>::WBYTES % 16 == 0, "16-byte copies into the column part");
 static_assert(kGmCols * M3Cfg<1>::R * 9 * 4 <= M3Cfg<1>::RING && kGmCols * M3Cfg<2>::R * 9 * 4 <= M3Cfg<2>::RING,
               "the partial sums reuse the ring");
+static_assert(16 * M3Cfg<2, true, 21, 16>::R * 9 * 4 <= M3Cfg<2, true, 21, 16>::RING,
+              "the 16-column partial sums reuse the ring");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
@@ -282,57 +291,62 @@ __device__ __forceinline__ void m3_decode(const uint8_t* bp, int ib, int t, cons
     dw = __half2float(*(const __half*) bp);
 }
 // One slot for warp w: blocks 2c and 2c + 1, sub-block w of each, i.e. the lanes L = w + 8 (kbx % 4) held in
-// acc[.][IIB + s] (IIB = 2 (c & 1)).  C fragment q: row 16 mt + g (q < 2) or + 8, column 2 t + (q & 1).
-template<int MT, bool Wide, int TY, int IIB>
-__device__ __forceinline__ void m3_slot(float (&acc)[MT][4][4], const uint8_t* slot, const uint32_t* s_grid,
+// acc[.][half][IIB + s] (IIB = 2 (c & 1)).  C fragment q: row 16 mt + g (q < 2) or + 8, column half * 8 + 2 t + (q & 1).
+// COLS = 16 decodes the weight once per (mt, h) and runs a second n8 mma for the columns 8 .. 15.
+template<int MT, bool Wide, int TY, int COLS, int IIB>
+__device__ __forceinline__ void m3_slot(float (&acc)[MT][COLS / 8][4][4], const uint8_t* slot, const uint32_t* s_grid,
                                         int ncols, int w, int g, int t, int c, int rb) {
-    using C = M3Cfg<MT, Wide, TY>;
+    using C = M3Cfg<MT, Wide, TY, COLS>;
     const uint32_t* sx = (const uint32_t*) (slot + C::WBYTES);
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int k = 8 * s + w;   // the slot's q8_1 block
-        uint32_t b0 = 0, b1 = 0;
-        if (g < ncols) {
-            const uint32_t* xp = sx + g * kM3ColWords + 9 * k;
-            b0 = xp[1 + t];
-            b1 = xp[5 + t];
-        }
-        const float d8a = 2 * t < ncols ? __low2float(*(const half2*) (sx + (2 * t) * kM3ColWords + 9 * k)) : 0.0f;
-        const float d8b =
-            2 * t + 1 < ncols ? __low2float(*(const half2*) (sx + (2 * t + 1) * kM3ColWords + 9 * k)) : 0.0f;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            uint32_t a[4];
-            int ls[2];
-            float dw[2];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int pad = Wide ? (g * rb + c * C::Seg) & 15 : 0;
-                const auto* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + pad + (C::Seg / 2) * s;
-                if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
-                else m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+        for (int half = 0; half < COLS / 8; ++half) {
+            const int cg = half * 8 + g;   // this half's column group
+            uint32_t b0 = 0, b1 = 0;
+            if (cg < ncols) {
+                const uint32_t* xp = sx + cg * kM3ColWords + 9 * k;
+                b0 = xp[1 + t];
+                b1 = xp[5 + t];
             }
-            int si[4];
-            gm_mma(si, a, b0, b1);
+            const int c0 = half * 8 + 2 * t;
+            const float d8a = c0 < ncols ? __low2float(*(const half2*) (sx + c0 * kM3ColWords + 9 * k)) : 0.0f;
+            const float d8b = c0 + 1 < ncols ? __low2float(*(const half2*) (sx + (c0 + 1) * kM3ColWords + 9 * k)) : 0.0f;
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                int sumi = si[q];
-                if constexpr (TY == 18) sumi = (ls[q >> 1] * sumi + sumi / 2) / 2;
-                else sumi *= ls[q >> 1];
-                const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
-                acc[mt][IIB + s][q] += d * sumi;
+            for (int mt = 0; mt < MT; ++mt) {
+                uint32_t a[4];
+                int ls[2];
+                float dw[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int pad = Wide ? (g * rb + c * C::Seg) & 15 : 0;
+                    const auto* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + pad + (C::Seg / 2) * s;
+                    if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                    else m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                }
+                int si[4];
+                gm_mma(si, a, b0, b1);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    int sumi = si[q];
+                    if constexpr (TY == 18) sumi = (ls[q >> 1] * sumi + sumi / 2) / 2;
+                    else sumi *= ls[q >> 1];
+                    const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
+                    acc[mt][half][IIB + s][q] += d * sumi;
+                }
             }
         }
     }
 }
 #endif
 
-template<int MT, bool Wide = false, int TY = 21>
-__global__ void __launch_bounds__(256, 2) mmvq_iq3_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
+template<int MT, bool Wide = false, int TY = 21, int COLS = 8>
+__global__ void __launch_bounds__(256, COLS == 8 ? 3 : 2) mmvq_iq3_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X, float* __restrict__ y,
                                                                int n_in, int n_out, int ncols, int ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = M3Cfg<MT, Wide, TY>;
+    using C = M3Cfg<MT, Wide, TY, COLS>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
     uint32_t* s_grid = (uint32_t*) (s_m3 + C::RING);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -401,13 +415,15 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3_mma_kernel(const uint8_t* __r
         if (c < nch) issue_x(c);
         gm_commit();
     }
-    float acc[MT][4][4];
+    float acc[MT][COLS / 8][4][4];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int half = 0; half < COLS / 8; ++half)
 #pragma unroll
-            for (int q = 0; q < 4; ++q) acc[mt][i][q] = 0.0f;
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[mt][half][i][q] = 0.0f;
     for (int c = 0; c < nch; ++c) {
         gm_wait<C::STAGES - 2>();   // slot c is here (this thread's copies) ...
         __syncthreads();            // ... and everyone's; slot (c - 1) % STAGES is free again
@@ -417,8 +433,8 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3_mma_kernel(const uint8_t* __r
         }
         gm_commit();
         const uint8_t* slot = s_m3 + (c % C::STAGES) * C::SLOT;
-        if (c & 1) m3_slot<MT, Wide, TY, 2>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
-        else m3_slot<MT, Wide, TY, 0>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
+        if (c & 1) m3_slot<MT, Wide, TY, COLS, 2>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
+        else m3_slot<MT, Wide, TY, COLS, 0>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
     }
     gm_wait<0>();
     __syncthreads();
@@ -426,20 +442,26 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3_mma_kernel(const uint8_t* __r
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {   // the butterfly's steps 16 (L and L + 16) and 8
-            const int row = 16 * mt + 8 * (q >> 1) + g, col = 2 * t + (q & 1);
-            const float lo = acc[mt][0][q] + acc[mt][2][q];
-            const float hi = acc[mt][1][q] + acc[mt][3][q];
-            s_part[(col * C::R + row) * 9 + w] = lo + hi;
-        }
+        for (int half = 0; half < COLS / 8; ++half)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {   // the butterfly's steps 16 (L and L + 16) and 8
+                const int row = 16 * mt + 8 * (q >> 1) + g, col = half * 8 + 2 * t + (q & 1);
+                const float lo = acc[mt][half][0][q] + acc[mt][half][2][q];
+                const float hi = acc[mt][half][1][q] + acc[mt][half][3][q];
+                s_part[(col * C::R + row) * 9 + w] = lo + hi;
+            }
     __syncthreads();
     {   // steps 4, 2 and 1: lanes 0..7 -> 0..3 -> 0..1 -> 0
-        const int row = tid % C::R, col = tid / C::R;
-        if (col < ncols && row0 + row < n_out) {
-            const float* p = s_part + (col * C::R + row) * 9;
-            const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
-            const float d0 = c0 + c2, d1 = c1 + c3;
-            y[(size_t) col * ld + row0 + row] = d0 + d1;
+        const int row = tid % C::R;
+#pragma unroll
+        for (int half = 0; half < COLS / 8; ++half) {
+            const int col = half * 8 + tid / C::R;
+            if (col < ncols && row0 + row < n_out) {
+                const float* p = s_part + (col * C::R + row) * 9;
+                const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
+                const float d0 = c0 + c2, d1 = c1 + c3;
+                y[(size_t) col * ld + row0 + row] = d0 + d1;
+            }
         }
     }
 #elif defined(__CUDA_ARCH__)

@@ -40,20 +40,33 @@ __device__ __forceinline__ void gm_mma16_k6(int (&d)[4], const uint32_t (&a)[2],
 // (w>>2)*64 + (w&1)*32 + 16*h + 4t + k takes the low nibble (w&2 == 0) or high nibble,
 // qh byte (w>>2)*32 + 16*h + 4t + k the 2-bit field at bits 2*(w&3).  The signed code is
 // the low 5 bits plus the sign extension of the 6th bit.
-__device__ __forceinline__ void q6k_decode(const uint8_t* bp, int w, int t, int h, uint32_t& word, int& sc) {
+__device__ __forceinline__ void q6k_decode(const uint8_t* bp, int w, int t, int h, bool aligned4, uint32_t& word,
+                                           int& sc) {
     const uint8_t* ql = bp;                    // 128 bytes: the low nibbles
     const uint8_t* qh = bp + 128;              // 64 bytes: the high 2 bits
     const int8_t* scales = (const int8_t*) (bp + 192);   // 16 signed scales
     const int p = w & 3, half128 = w >> 2;
     const int ql_base = half128 * 64 + (p & 1) * 32 + 16 * h + 4 * t;
     const int qh_base = half128 * 32 + 16 * h + 4 * t;
-    const int nib_shift = (p & 2) ? 4 : 0;
-    uint32_t lo = 0, hi5 = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        lo |= (uint32_t) ((ql[ql_base + k] >> nib_shift) & 0xF) << (8 * k);
-        hi5 |= (uint32_t) ((qh[qh_base + k] >> (2 * p)) & 3) << (4 + 8 * k);
+    uint32_t ql_word, qh_word;
+    if (aligned4) {
+        // One aligned uint32 load per plane: ql_base and qh_base are multiples of 4.
+        ql_word = *(const uint32_t*) (ql + ql_base);
+        qh_word = *(const uint32_t*) (qh + qh_base);
+    } else {
+        // Seg / 2 = 210 is 2 mod 4, so the second block of a segment is only 2-byte aligned;
+        // ql_base and qh_base are multiples of 4, so both planes are 2-byte aligned here and
+        // two uint16 loads per plane suffice (the branch is uniform across the warp: it
+        // depends only on s, which every lane shares).
+        ql_word = *(const uint16_t*) (ql + ql_base) |
+                  ((uint32_t) *(const uint16_t*) (ql + ql_base + 2) << 16);
+        qh_word = *(const uint16_t*) (qh + qh_base) |
+                  ((uint32_t) *(const uint16_t*) (qh + qh_base + 2) << 16);
     }
+    // The low nibble (p & 2 == 0) or the high nibble of each ql byte is the 4-bit code; the
+    // 2-bit field at bits 2p..2p+1 of each qh byte moves to bits 4-5 of the output byte.
+    const uint32_t lo = (p & 2) ? (ql_word >> 4) & 0x0F0F0F0F : ql_word & 0x0F0F0F0F;
+    const uint32_t hi5 = ((qh_word >> (2 * p)) & 0x03030303u) << 4;
     word = (lo | (hi5 & 0x10101010u)) + ((~hi5) & 0x20202020u) * 7u;
     sc = scales[half128 * 8 + 2 * p + h];
 }
@@ -86,8 +99,8 @@ __device__ __forceinline__ void k6_slot(float (&acc)[MT][4][4], const uint8_t* s
             for (int h = 0; h < 2; ++h) {
                 const uint8_t* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + (C::Seg / 2) * s;
                 d[h] = __half2float(*(const __half*) (bp + 208));   // d is last
-                q6k_decode(bp, w, t, 0, a0[h], sc0[h]);
-                q6k_decode(bp, w, t, 1, a1[h], sc1[h]);
+                q6k_decode(bp, w, t, 0, s == 0, a0[h], sc0[h]);
+                q6k_decode(bp, w, t, 1, s == 0, a1[h], sc1[h]);
             }
             int si0[4], si1[4];
             gm_mma16_k6(si0, a0, b0);

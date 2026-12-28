@@ -162,11 +162,9 @@ void native_product_impl(const Mat& m, const void* bf16, float* y, int64_t ld, i
     const int K = (int) m.K, N = (int) m.rows;
     if (rows <= 0 || rows > kRows || K > 19968 || ld < N || (N != ld && N > 19968))
         throw std::invalid_argument("museglimmer: native window exceeds scratch");
-    // Sibling projections on this stream consume the same rows of Q8_1.
-    if (bf16) {
-        bk::to_f32(static_cast<const uint16_t*>(bf16), b.x, (int64_t) rows * K, st);
-        bk::quantize_q8_1_rows(b.x, rows, K, b.q8, st);
-    }
+    // Sibling projections on this stream consume the same rows of Q8_1. One pass from bf16: the f32
+    // intermediate of to_f32 + quantize_q8_1_rows never touches memory, and the q8_1 bits are identical.
+    if (bf16) bk::quantize_q8_1_rows_bf16(static_cast<const uint16_t*>(bf16), rows, K, b.q8, st);
     if (m.type == 12 && bk::q4k_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (m.type == 13 && bk::q5k_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (m.type == 14 && bk::q6k_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
@@ -174,6 +172,8 @@ void native_product_impl(const Mat& m, const void* bf16, float* y, int64_t ld, i
     if (bk::iq3_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (m.type == 17 && bk::iq2xs_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (m.type == 22 && bk::iq2s_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
+    if (m.type == 16 && bk::iq2xxs_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
+    if (m.type == 23 && bk::iq4xs_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     // One call for all rows: mmvq_multi_kernel tiles internally (NC <= 8) and reuses the row from L1,
     // instead of re-reading the weight matrix from HBM for every 8-row chunk.
     float* dst = N == ld ? y : b.tmp;

@@ -15,10 +15,11 @@ namespace {
 
 template<int MT, bool Wide = false> struct K5Cfg {
     static constexpr int R = 16 * MT;                              // rows per block
-    static constexpr int STAGES = MT == 1 ? 4 : 3;
+    static constexpr int STAGES = MT == 1 ? 4 : 2;
     static constexpr int Seg = 2 * sizeof(block_q5_K);             // two 256-value blocks per row
     // 176-byte blocks and a 352-byte segment are 16-byte multiples, so pad is always 0 and
-    // Pitch = Seg keeps three ring slots in 48 KB of static shared memory.
+    // Pitch = Seg keeps the ring in 48 KB of static shared memory (two slots at MT = 2, so
+    // three blocks fit per SM under __launch_bounds__(256, 3)).
     static constexpr int Pitch = (Seg + 15) / 16 * 16;
     static constexpr int WBYTES = R * Pitch;                       // weight bytes of a slot
     static constexpr int SLOT = WBYTES + kGmCols * kM3ColWords * 4;
@@ -41,19 +42,23 @@ __device__ __forceinline__ void q5k_decode(const uint8_t* bp, int ib, int t, uin
     const uint8_t* qs = bp + 48;   // 128 bytes: the low 4 bits
     const int g = ib >> 1, i = ib & 1;
     const int base = g * 32;       // the group's 32 bytes in qs
-    const int shift = i ? 4 : 0;
     const int hbit = 2 * g + i;
-    uint32_t w0 = 0, w1 = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int v0 = 4 * t + k, v1 = 16 + 4 * t + k;
-        w0 |= ((uint32_t) ((qs[base + v0] >> shift) & 0xF) |
-               ((uint32_t) ((qh[v0] >> hbit) & 1) << 4)) << (8 * k);
-        w1 |= ((uint32_t) ((qs[base + v1] >> shift) & 0xF) |
-               ((uint32_t) ((qh[v1] >> hbit) & 1) << 4)) << (8 * k);
+    // One aligned uint32 load per word: the four values at 4t..4t+3 (and at 16+4t..16+4t+3)
+    // sit in one word each (base, 4t and 16 are multiples of 4, and pad is always 0). The low
+    // nibble (i = 0) or the high nibble (i = 1) of each qs byte is the 4-bit code; the 5th bit
+    // of value v is bit hbit of qh[v], gathered into bit 4 of the word's byte.
+    const uint32_t xs0 = *(const uint32_t*) (qs + base + 4 * t);
+    const uint32_t xs1 = *(const uint32_t*) (qs + base + 16 + 4 * t);
+    const uint32_t qh_mask = 0x01010101u << hbit;
+    const uint32_t b0 = ((*(const uint32_t*) (qh + 4 * t) & qh_mask) >> hbit) << 4;
+    const uint32_t b1 = ((*(const uint32_t*) (qh + 16 + 4 * t) & qh_mask) >> hbit) << 4;
+    if (i) {
+        lo = ((xs0 >> 4) & 0x0F0F0F0F) | b0;
+        hi = ((xs1 >> 4) & 0x0F0F0F0F) | b1;
+    } else {
+        lo = (xs0 & 0x0F0F0F0F) | b0;
+        hi = (xs1 & 0x0F0F0F0F) | b1;
     }
-    lo = w0;
-    hi = w1;
     const uint8_t* scales = bp + 4;
     if (ib < 4) {
         sc = scales[ib] & 63;
@@ -113,7 +118,7 @@ __device__ __forceinline__ void k5_slot(float (&acc)[MT][4][4], const uint8_t* s
 #endif
 
 template<int MT, bool Wide = false>
-__global__ void __launch_bounds__(256, 2) mmvq_q5k_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
+__global__ void __launch_bounds__(256, 3) mmvq_q5k_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X,
                                                                float* __restrict__ y, int n_in, int n_out,
                                                                int ncols, int ld, int nc, bool split) {

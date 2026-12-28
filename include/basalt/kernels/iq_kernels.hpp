@@ -27,6 +27,8 @@ size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 /// `lead_fm`: with the instructions native_quantize_q8_1 compiles to (it is built with fast math, this is not), so the blocks are
 /// the bits that quantizer writes: a second card that computes a pair for the main card's activations uses it.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm = false);
+/// bf16 input, one pass: the same q8_1 bits as to_f32 + quantize_q8_1_rows, without the f32 round-trip.
+void quantize_q8_1_rows_bf16(const uint16_t* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 /// quantize_q8_1_rows that also copies `n_words` 32-bit words from `src` to `dst` in the same launch.  Every pointer
 /// may be mapped host memory: the card's SMs read it, so a copy queued on the card's copy engines does not delay it.
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
@@ -40,6 +42,12 @@ bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int
                         void* stream);
 /// IQ2_S on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
 bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream);
+/// IQ2_XXS on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq2xxs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream);
+/// IQ4_XS on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq4xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                         void* stream);
 /// Q4_K on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
 bool q4k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,

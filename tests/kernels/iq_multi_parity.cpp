@@ -26,9 +26,11 @@
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
 #include "iq_multi_reference.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include <cuda_bf16.h>
 
 #include <cuda_runtime.h>
 
@@ -344,7 +346,7 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
 // Compare every column against a one-column call, including the last partial tile and untouched row padding.
 void check_aligned_iq3(int t, int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
     if (!k::iq_mmvq_mma_available()) return;
-    const int ld = N + 11, cols = 16;
+    const int ld = N + 11, cols = 17;
     auto w = random_rows(t, N, K, rng);
     auto x = random_x(cols * K, rng);
     std::copy_n(x.begin(), K, x.begin() + 9 * K);
@@ -361,7 +363,7 @@ void check_aligned_iq3(int t, int K, int N, cudaStream_t s, std::mt19937& rng, b
     ck(cudaStreamSynchronize(s), "aligned reference");
     ck(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost), "aligned reference");
     int bad = 0;
-    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16}) {
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17}) {
         ck(cudaMemsetAsync(dy, 0, got.size() * 4, s), "aligned clear");
         const bool ran = k::iq3_mmvq_aligned(t, dw, q, dy, K, N, nc, ld, s);
         bad += ran != (nc > 1);
@@ -396,6 +398,31 @@ void check_aligned_iq3(int t, int K, int N, cudaStream_t s, std::mt19937& rng, b
         }
     }
     cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
+}
+
+// quantize_q8_1_rows_bf16 against the to_f32 + quantize_q8_1_rows two-step path: bitwise.
+void check_q8_1_bf16(cudaStream_t s, std::mt19937& rng) {
+    const int rows = 17, K = 6656;   // the spec-16 verify window's shape
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<uint16_t> xb(rows * K);
+    for (auto& v : xb) { const __nv_bfloat16 b = __float2bfloat16_rn(dist(rng)); std::memcpy(&v, &b, 2); }
+    auto* db = dalloc<uint16_t>(xb.size());
+    auto* df = dalloc<float>(xb.size());
+    const size_t qbytes = (size_t) rows * (K / 32) * 36;
+    auto* qa = dalloc<uint8_t>(qbytes);
+    auto* qb = dalloc<uint8_t>(qbytes);
+    ck(cudaMemcpy(db, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice), "bf16 host");
+    k::to_f32(db, df, (int64_t) rows * K, s);
+    k::quantize_q8_1_rows(df, rows, K, qa, s);
+    k::quantize_q8_1_rows_bf16(db, rows, K, qb, s);
+    ck(cudaStreamSynchronize(s), "q8_1 bf16 sync");
+    std::vector<uint8_t> a(qbytes), b(qbytes);
+    ck(cudaMemcpy(a.data(), qa, qbytes, cudaMemcpyDeviceToHost), "q8_1 ref");
+    ck(cudaMemcpy(b.data(), qb, qbytes, cudaMemcpyDeviceToHost), "q8_1 fused");
+    const int bad = std::memcmp(a.data(), b.data(), qbytes) != 0;
+    std::printf("q8_1 bf16 fused vs two-step %d x %d: %s\n", rows, K, bad ? "MISMATCH" : "bitwise equal");
+    if (bad) ++g_fail;
+    cudaFree(db); cudaFree(df); cudaFree(qa); cudaFree(qb);
 }
 
 // IQ2_XS on the tensor-core kernel (two m16n8k16 MMAs per 32-value sub-block, one per 16-value scale
@@ -449,6 +476,116 @@ void check_aligned_iq2xs(int K, int N, cudaStream_t s, std::mt19937& rng, bool p
             });
             float us = 1e3f * time_ms(s, 100, [&] { k::iq2xs_mmvq_aligned(dw, q, dy, K, N, nc, N, s); });
             std::printf("IQ2_XS %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
+                        N, K, nc, base, us, w.size() / (1e3 * us));
+        }
+    }
+    cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
+}
+
+void check_aligned_iq2xxs(int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int ld = N + 11, cols = 17;
+    auto w = random_rows(16, N, K, rng);
+    auto x = random_x(cols * K, rng);
+    std::copy_n(x.begin(), K, x.begin() + 9 * K);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * cols);
+    auto* dy = dalloc<float>(cols * ld);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "aligned weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "aligned inputs");
+    k::quantize_q8_1_rows(dx, cols, K, q, s);
+    std::vector<float> ref(cols * N), got(cols * ld);
+    for (int c = 0; c < cols; ++c) k::iq_mmvq(16, dw, q + c * stride, dy + c * N, K, N, 1, s);
+    ck(cudaStreamSynchronize(s), "aligned reference");
+    ck(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost), "aligned reference");
+    int bad = 0;
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17}) {
+        ck(cudaMemsetAsync(dy, 0, got.size() * 4, s), "aligned clear");
+        const bool ran = k::iq2xxs_mmvq_aligned(dw, q, dy, K, N, nc, ld, s);
+        bad += ran != (nc > 1);
+        ck(cudaStreamSynchronize(s), "aligned sync");
+        ck(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "aligned result");
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < ld; ++r) {
+                const float expected = ran && c < nc && r < N ? ref[c * N + r] : 0.f;
+                bad += std::memcmp(&expected, &got[c * ld + r], 4) != 0 || !std::isfinite(expected);
+            }
+    }
+    // Sample rows across the matrix against independently dequantized CPU weights.
+    std::vector<uint8_t> q8(stride * cols);
+    ck(cudaMemcpy(q8.data(), q, q8.size(), cudaMemcpyDeviceToHost), "aligned q8");
+    if (!iq_reference::check_iq3("IQ2_XXS", 16, K, N, cols, ld, w, q8, got)) ++bad;
+    bad += k::iq2xxs_mmvq_aligned(dw + 2, q, dy, K, N, 8, ld, s);
+    bad += k::iq2xxs_mmvq_aligned(dw, q + 4, dy, K, N, 8, ld, s);
+    bad += k::iq2xxs_mmvq_aligned(dw, q, dy, K, N - 1, 8, ld, s);
+    bad += k::iq2xxs_mmvq_aligned(dw, q, dy, K, N, 8, N - 1, s);
+    bad += k::iq2xxs_mmvq_aligned(dw, q, dy, K - 256, N, 8, ld, s);
+    std::printf("IQ2_XXS aligned %d x %d, strided vs single: %d discrepancies\n", N, K, bad);
+    if (bad) ++g_fail;
+    if (profile) {
+        for (int nc : {8, 16}) {
+            float base = 1e3f * time_ms(s, 100, [&] {
+                for (int c = 0; c < nc; c += 8) k::iq_mmvq(16, dw, q + c * stride, dy + c * N, K, N, 8, s);
+            });
+            float us = 1e3f * time_ms(s, 100, [&] { k::iq2xxs_mmvq_aligned(dw, q, dy, K, N, nc, N, s); });
+            std::printf("IQ2_XXS %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
+                        N, K, nc, base, us, w.size() / (1e3 * us));
+        }
+    }
+    cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
+}
+
+void check_aligned_iq4xs(int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int ld = N + 11, cols = 17;
+    auto w = random_rows(23, N, K, rng);
+    auto x = random_x(cols * K, rng);
+    std::copy_n(x.begin(), K, x.begin() + 9 * K);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * cols);
+    auto* dy = dalloc<float>(cols * ld);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "aligned weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "aligned inputs");
+    k::quantize_q8_1_rows(dx, cols, K, q, s);
+    std::vector<float> ref(cols * N), got(cols * ld);
+    for (int c = 0; c < cols; ++c) k::iq_mmvq(23, dw, q + c * stride, dy + c * N, K, N, 1, s);
+    ck(cudaStreamSynchronize(s), "aligned reference");
+    ck(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost), "aligned reference");
+    int bad = 0;
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17}) {
+        ck(cudaMemsetAsync(dy, 0, got.size() * 4, s), "aligned clear");
+        const bool ran = k::iq4xs_mmvq_aligned(dw, q, dy, K, N, nc, ld, s);
+        bad += ran != (nc > 1);
+        ck(cudaStreamSynchronize(s), "aligned sync");
+        ck(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "aligned result");
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < ld; ++r) {
+                const float expected = ran && c < nc && r < N ? ref[c * N + r] : 0.f;
+                bad += std::memcmp(&expected, &got[c * ld + r], 4) != 0 || !std::isfinite(expected);
+            }
+    }
+    // Sample rows across the matrix against independently dequantized CPU weights.
+    std::vector<uint8_t> q8(stride * cols);
+    ck(cudaMemcpy(q8.data(), q, q8.size(), cudaMemcpyDeviceToHost), "aligned q8");
+    if (!iq_reference::check_iq3("IQ4_XS", 23, K, N, cols, ld, w, q8, got)) ++bad;
+    bad += k::iq4xs_mmvq_aligned(dw + 2, q, dy, K, N, 8, ld, s);
+    bad += k::iq4xs_mmvq_aligned(dw, q + 4, dy, K, N, 8, ld, s);
+    bad += k::iq4xs_mmvq_aligned(dw, q, dy, K, N - 1, 8, ld, s);
+    bad += k::iq4xs_mmvq_aligned(dw, q, dy, K, N, 8, N - 1, s);
+    bad += k::iq4xs_mmvq_aligned(dw, q, dy, K - 256, N, 8, ld, s);
+    std::printf("IQ4_XS aligned %d x %d, strided vs single: %d discrepancies\n", N, K, bad);
+    if (bad) ++g_fail;
+    if (profile) {
+        for (int nc : {8, 16}) {
+            float base = 1e3f * time_ms(s, 100, [&] {
+                for (int c = 0; c < nc; c += 8) k::iq_mmvq(23, dw, q + c * stride, dy + c * N, K, N, 8, s);
+            });
+            float us = 1e3f * time_ms(s, 100, [&] { k::iq4xs_mmvq_aligned(dw, q, dy, K, N, nc, N, s); });
+            std::printf("IQ4_XS %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
                         N, K, nc, base, us, w.size() / (1e3 * us));
         }
     }
@@ -639,6 +776,51 @@ void check_aligned_strided_tail(int type, int K, int N, cudaStream_t s, std::mt1
 
 // Q5_K on the tensor-core kernel vs the scalar native_mmvq at ncols 1.  Same tolerance
 // structure as Q4_K; the CPU double reference is the gold check.
+// The --bench profile block of check_aligned_q5k, split out so a DRAM-resident shape can
+// bench without the (slow, at that size) CPU parity pass. dw and q are the already-staged
+// weights and 17-column q8_1 buffer.
+void bench_q5k_shape(int K, int N, uint8_t* dw, uint8_t* q, size_t stride, int cols, cudaStream_t s) {
+    // Larger column counts (prefill-like windows) need their own X and output buffers.
+    auto* q64 = dalloc<uint8_t>(stride * 64);
+    auto* dy64 = dalloc<float>(64 * N);
+    for (int c = 0; c < 64; ++c)
+        ck(cudaMemcpyAsync(q64 + c * stride, q + (c % cols) * stride, stride, cudaMemcpyDeviceToDevice, s),
+           "q64 copy");
+    for (int nc : {8, 16, 32, 64}) {
+        float base = 1e3f * time_ms(s, 100, [&] {
+            for (int c = 0; c < nc; c += 8) k::native_mmvq(13, dw, q64 + c * stride, dy64 + c * N, K, N, 8, s);
+        });
+        float us = 1e3f * time_ms(s, 100, [&] { k::q5k_mmvq_aligned(dw, q64, dy64, K, N, nc, N, s); });
+        std::printf("Q5_K %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
+                    N, K, nc, base, us, (double) N * (K / 256) * 176 / (1e3 * us));
+    }
+    cudaFree(q64); cudaFree(dy64);
+}
+
+// Bench-only Q5_K at a DRAM-resident shape (weights exceed L2); correctness is covered by
+// the smaller shapes in check_aligned_q5k.
+void bench_only_q5k(int K, int N, cudaStream_t s, std::mt19937& rng) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int cols = 17;
+    auto w = random_rows(13, N, K, rng);
+    std::uniform_int_distribution<int> ex(2, 8), man(0, 1023), sgn(0, 3);
+    const size_t bs = k::iq_row_bytes(13, 256);
+    for (size_t o = 0; o < w.size(); o += bs) {
+        const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + ex(rng) % 4) << 10) | man(rng));
+        std::memcpy(&w[o + 2], &h, 2);
+    }
+    auto x = random_x(cols * K, rng);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * cols);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "bench weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "bench inputs");
+    k::quantize_q8_1_rows(dx, cols, K, q, s);
+    bench_q5k_shape(K, N, dw, q, stride, cols, s);
+    cudaFree(dw); cudaFree(dx); cudaFree(q);
+}
+
 void check_aligned_q5k(int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
     if (!k::iq_mmvq_mma_available()) return;
     const int ld = N + 11, cols = 17;
@@ -697,23 +879,7 @@ void check_aligned_q5k(int K, int N, cudaStream_t s, std::mt19937& rng, bool pro
     bad += k::q5k_mmvq_aligned(dw, q, dy, K - 256, N, 8, ld, s);
     std::printf("Q5_K aligned %d x %d, strided vs single: %d discrepancies, ref rel <= %.2e\n", N, K, bad, worst);
     if (bad) ++g_fail;
-    if (profile) {
-        // Larger column counts (prefill-like windows) need their own X and output buffers.
-        auto* q64 = dalloc<uint8_t>(stride * 64);
-        auto* dy64 = dalloc<float>(64 * N);
-        for (int c = 0; c < 64; ++c)
-            ck(cudaMemcpyAsync(q64 + c * stride, q + (c % cols) * stride, stride, cudaMemcpyDeviceToDevice, s),
-               "q64 copy");
-        for (int nc : {8, 16, 32, 64}) {
-            float base = 1e3f * time_ms(s, 100, [&] {
-                for (int c = 0; c < nc; c += 8) k::native_mmvq(13, dw, q64 + c * stride, dy64 + c * N, K, N, 8, s);
-            });
-            float us = 1e3f * time_ms(s, 100, [&] { k::q5k_mmvq_aligned(dw, q64, dy64, K, N, nc, N, s); });
-            std::printf("Q5_K %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
-                        N, K, nc, base, us, w.size() / (1e3 * us));
-        }
-        cudaFree(q64); cudaFree(dy64);
-    }
+    if (profile) bench_q5k_shape(K, N, dw, q, stride, cols, s);
     cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
 }
 
@@ -1132,6 +1298,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
+    check_q8_1_bf16(s, rng);
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
@@ -1178,9 +1345,18 @@ int main(int argc, char** argv) {
     check_aligned_iq2s(5120, 2304, s, rng, do_bench);
     check_aligned_iq2s(512, 32, s, rng, do_bench);
     check_aligned_iq2s(6656, 19968, s, rng, do_bench);
+    check_aligned_iq2xxs(5120, 2304, s, rng, do_bench);
+    check_aligned_iq2xxs(512, 32, s, rng, do_bench);
+    check_aligned_iq2xxs(6656, 19968, s, rng, do_bench);
+    check_aligned_iq4xs(5120, 2304, s, rng, do_bench);
+    check_aligned_iq4xs(512, 32, s, rng, do_bench);
+    check_aligned_iq4xs(6656, 19968, s, rng, do_bench);
     check_aligned_q4k(6656, 256, s, rng, do_bench);   // the Ora pack's K-quant shape
+    check_aligned_q4k(6656, 6656, s, rng, do_bench);   // the drafter fc.* shape (spec-8's dominant Q4_K)
     check_aligned_q4k(512, 32, s, rng, do_bench);
     check_aligned_q5k(6656, 256, s, rng, do_bench);
+    check_aligned_q5k(6656, 4096, s, rng, do_bench);
+    if (do_bench) bench_only_q5k(6656, 16384, s, rng);
     check_aligned_q5k(512, 32, s, rng, do_bench);
     check_aligned_q6k(6656, 256, s, rng, do_bench);
     check_aligned_q6k(512, 32, s, rng, do_bench);

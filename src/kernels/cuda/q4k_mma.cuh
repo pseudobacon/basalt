@@ -15,7 +15,9 @@ namespace {
 
 template<int MT, bool Wide = false> struct K4Cfg {
     static constexpr int R = 16 * MT;                              // rows per block
-    static constexpr int STAGES = MT == 1 ? 5 : 3;
+    // 2 stages at MT=2: the ring's third slot costs a third of the shared memory, and
+    // inter-block warp switching hides the DRAM latency better than a deeper ring.
+    static constexpr int STAGES = MT == 1 ? 5 : 2;
     static constexpr int Seg = 2 * sizeof(block_q4_K);             // two 256-value blocks per row
     static constexpr int Pitch = Wide ? (Seg + 12 + 15) / 16 * 16 : Seg;
     static constexpr int WBYTES = R * Pitch;                       // weight bytes of a slot
@@ -35,15 +37,17 @@ __device__ __forceinline__ void q4k_decode(const uint8_t* bp, int ib, int t, uin
                                            int& sc, int& m, float& d, float& dmin) {
     const uint8_t* qs = bp + 16;   // after dm (4 bytes) and scales (12 bytes)
     const int base = (ib & 1) ? ((ib - 1) / 2) * 32 : (ib / 2) * 32;
-    const int shift = (ib & 1) ? 4 : 0;
-    uint32_t w0 = 0, w1 = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        w0 |= (uint32_t) ((qs[base + 4 * t + k] >> shift) & 0xF) << (8 * k);
-        w1 |= (uint32_t) ((qs[base + 16 + 4 * t + k] >> shift) & 0xF) << (8 * k);
+    // One aligned load per word: the four codes at 4t..4t+3 sit in one uint32 (base and 4t are
+    // multiples of 4); the low nibble (shift 0) or the high nibble (shift 4) of each byte is the code.
+    const uint32_t x0 = *(const uint32_t*) (qs + base + 4 * t);
+    const uint32_t x1 = *(const uint32_t*) (qs + base + 16 + 4 * t);
+    if (ib & 1) {
+        lo = (x0 >> 4) & 0x0F0F0F0F;
+        hi = (x1 >> 4) & 0x0F0F0F0F;
+    } else {
+        lo = x0 & 0x0F0F0F0F;
+        hi = x1 & 0x0F0F0F0F;
     }
-    lo = w0;
-    hi = w1;
     const uint8_t* scales = bp + 4;
     if (ib < 4) {
         sc = scales[ib] & 63;
@@ -103,7 +107,7 @@ __device__ __forceinline__ void k4_slot(float (&acc)[MT][4][4], const uint8_t* s
 #endif
 
 template<int MT, bool Wide = false>
-__global__ void __launch_bounds__(256, 2) mmvq_q4k_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
+__global__ void __launch_bounds__(256, 3) mmvq_q4k_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X,
                                                                float* __restrict__ y, int n_in, int n_out,
                                                                int ncols, int ld, int nc, bool split) {

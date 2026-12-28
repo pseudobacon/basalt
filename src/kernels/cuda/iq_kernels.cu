@@ -42,6 +42,8 @@
 #include "iq_kernels_mma.cuh"
 #include "iq2xs_mma.cuh"
 #include "iq2s_mma.cuh"
+#include "iq2xxs_mma.cuh"
+#include "iq4xs_mma.cuh"
 #include "q4k_mma.cuh"
 #include "q5k_mma.cuh"
 #include "q6k_mma.cuh"
@@ -207,6 +209,16 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     check("quantize_q8_1_rows");
 }
 
+// bf16 input, one pass: the same q8_1 bits as to_f32 + quantize_q8_1_rows, without the f32 round-trip.
+void quantize_q8_1_rows_bf16(const uint16_t* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    const long long n = (long long) n_rows * n_cols;
+    if (n <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    quantize_q8_1_bf16_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x), (block_q8_1*) y, n);
+    check("quantize_q8_1_rows_bf16");
+}
+
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
                              int n_words, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
@@ -226,15 +238,25 @@ bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, in
     if ((type != 21 && type != 18) || ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 ||
         ld < N || ld > INT32_MAX || (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
         return false;
-    auto kernel = type == 21 ? mmvq_iq3_mma_kernel<2, true, 21> : mmvq_iq3_mma_kernel<2, true, 18>;
     const size_t rb = iq_row_bytes(type, K);
+    // IQ3_S on more than 8 columns takes the 16-column kernel (one weight decode per two n8 mmas); tiles of
+    // <= 8 keep the 3-stage 8-column kernel, so a spec-8 window pays nothing for the wider tile.
+    const int wide = type == 21 && ncols > 8 ? 16 : kGmCols;
     for (int col = 0; col < ncols; ) {
         // Keep the last two columns together when a full tile would leave one.
         const int left = ncols - col;
-        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const int n = left == wide + 1 ? wide - 1 : std::min(left, wide);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        launch_pdl(kernel, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
-                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        const dim3 grid((unsigned) (N / 32));
+        if (n > kGmCols && type == 21)
+            launch_pdl(mmvq_iq3_mma_kernel<2, true, 21, 16>, grid, dim3(256), 0, (cudaStream_t) stream,
+                       (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else if (type == 21)
+            launch_pdl(mmvq_iq3_mma_kernel<2, true, 21>, grid, dim3(256), 0, (cudaStream_t) stream,
+                       (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else
+            launch_pdl(mmvq_iq3_mma_kernel<2, true, 18>, grid, dim3(256), 0, (cudaStream_t) stream,
+                       (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
         col += n;
     }
     check("iq3_mmvq_aligned");
@@ -247,16 +269,75 @@ bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int
         (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
         return false;
     const size_t rb = iq_row_bytes(17, K);
+    // More than 8 columns takes the 16-column kernel (one weight decode per two n8 mma pairs); tiles of <= 8
+    // keep the 3-stage 8-column kernel, so a spec-8 window pays nothing for the wider tile.
+    const int wide = ncols > 8 ? 16 : kGmCols;
     for (int col = 0; col < ncols; ) {
         // Keep the last two columns together when a full tile would leave one.
         const int left = ncols - col;
-        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const int n = left == wide + 1 ? wide - 1 : std::min(left, wide);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        launch_pdl(mmvq_iq2xs_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
-                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        if (n > kGmCols)
+            launch_pdl(mmvq_iq2xs_mma_kernel<2, true, 16>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else
+            launch_pdl(mmvq_iq2xs_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
         col += n;
     }
     check("iq2xs_mmvq_aligned");
+    return true;
+}
+
+bool iq2xxs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                         void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(16, K);
+    // More than 8 columns takes the 16-column kernel (one weight decode per two n8 mmas); tiles of <= 8
+    // keep the 3-stage 8-column kernel, so a spec-8 window pays nothing for the wider tile.
+    const int wide = ncols > 8 ? 16 : kGmCols;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == wide + 1 ? wide - 1 : std::min(left, wide);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (n > kGmCols)
+            launch_pdl(mmvq_iq2xxs_mma_kernel<2, true, 16>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else
+            launch_pdl(mmvq_iq2xxs_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq2xxs_mmvq_aligned");
+    return true;
+}
+
+bool iq4xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(23, K);
+    // More than 8 columns takes the 16-column kernel (one weight decode per two n8 mmas); tiles of <= 8
+    // keep the 3-stage 8-column kernel, so a spec-8 window pays nothing for the wider tile.
+    const int wide = ncols > 8 ? 16 : kGmCols;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == wide + 1 ? wide - 1 : std::min(left, wide);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (n > kGmCols)
+            launch_pdl(mmvq_iq4xs_mma_kernel<2, true, 16>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else
+            launch_pdl(mmvq_iq4xs_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq4xs_mmvq_aligned");
     return true;
 }
 
@@ -266,13 +347,20 @@ bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int 
         (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
         return false;
     const size_t rb = iq_row_bytes(22, K);
+    // More than 8 columns takes the 16-column kernel (one weight decode per two n8 mma pairs); tiles of <= 8
+    // keep the 3-stage 8-column kernel, so a spec-8 window pays nothing for the wider tile.
+    const int wide = ncols > 8 ? 16 : kGmCols;
     for (int col = 0; col < ncols; ) {
         // Keep the last two columns together when a full tile would leave one.
         const int left = ncols - col;
-        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const int n = left == wide + 1 ? wide - 1 : std::min(left, wide);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        launch_pdl(mmvq_iq2s_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
-                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        if (n > kGmCols)
+            launch_pdl(mmvq_iq2s_mma_kernel<2, true, 16>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        else
+            launch_pdl(mmvq_iq2s_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0,
+                       (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
         col += n;
     }
     check("iq2s_mmvq_aligned");

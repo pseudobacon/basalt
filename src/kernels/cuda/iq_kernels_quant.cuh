@@ -69,6 +69,16 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     q8_1_store_by<LEAD>(x[i], y, i);
 }
 
+// The bf16 twin: to_f32 followed by quantize_q8_1_kernel in one pass, so the f32 intermediate never
+// touches memory. __bfloat162float is the same conversion to_f32_kernel makes, and q8_1_store is the
+// same arithmetic, so the q8_1 bits are identical to the two-step path.
+__global__ void quantize_q8_1_bf16_kernel(const __nv_bfloat16* __restrict__ x, block_q8_1* __restrict__ y,
+                                          long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    q8_1_store(__bfloat162float(x[i]), y, i);
+}
+
 // quantize_q8_1_kernel whose blocks past `qblocks` copy `n_words` words from src to dst instead
 template<bool LEAD = false>
 __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n,
