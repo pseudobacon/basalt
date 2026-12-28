@@ -223,20 +223,54 @@ def build(a):
             add("dflash." + key, t.type_id, t.shape, part)
     elif getattr(a, "drafter_dir", None):
         # The NVFP4 assistant release's DFlash 2 drafter (safetensors) as dflash.* tensors, the same
-        # checkpoint_museglimmer_drafter.py plan the safetensors pack path writes; only the drafter items,
-        # materialized into parts here.
+        # checkpoint_museglimmer_drafter.py plan the safetensors pack path writes; only the drafter items.
+        # The native loader takes dflash matrices as Q4_K only, so the plan's NVFP4_PLANES matrices are
+        # dequantized and re-encoded as Q4_K here; BF16/F32 items pass through unchanged.
         import checkpoint_museglimmer as M
         import checkpoint_museglimmer_drafter as D
+        from quant_codecs import q4_k, fp8_e4m3_table
         dck = M.Checkpoint(a.drafter_dir, single=True)
         plan = object.__new__(M.Plan)   # bare: no text plan, only D.add's drafter items
         plan.items = []
         plan.ck = _TextStub(h, kv["museglimmer.vocab_size"], kv["museglimmer.block_count"])
         D.add(plan, dck)
         kv.update(D.kv(plan.dg))
+        e2m1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
+        e2m1 = np.concatenate([e2m1, -e2m1])
+        e4m3 = fp8_e4m3_table()
+        scales = {}
         for item in plan.items:
+            if item[1] == "F32" and item[0].endswith(".scale"):
+                scales[item[0][:-len(".scale")]] = np.frombuffer(plan.tensor_bytes(item), dtype="<f4")[0]
+        for item in plan.items:
+            if item[1] == "NVFP4_PLANES":
+                K, R = item[2]
+                part = plan.tensor_bytes(item)
+                raw = b"".join(part.chunks)
+                codes = np.frombuffer(raw[:R * K // 2], dtype=np.uint8)
+                lo = e2m1[codes & 15].reshape(R, K // 2)
+                hi = e2m1[codes >> 4].reshape(R, K // 2)
+                v = np.empty((R, K), np.float32)
+                v[:, 0::2], v[:, 1::2] = lo, hi
+                tiles = np.frombuffer(raw[R * K // 2:], dtype=np.uint8)
+                sc = tiles.reshape(R // 128, K // 16 // 4, 32, 4, 4).transpose(0, 3, 2, 1, 4).reshape(R, K // 16)
+                v *= e4m3[sc].repeat(16, axis=1) * scales[item[0][:-len(".weight")]]
+                q4 = q4_k(np.ascontiguousarray(v))
+                add(item[0], 12, [K, R], Stream(len(q4), iter([q4])))
+                continue
+            if item[1] == "F32" and item[0].endswith(".scale"):
+                continue   # the NVFP4 tensor scale, folded into the Q4_K encoding
             part = plan.tensor_bytes(item)
             if isinstance(part, bytes):
                 part = Stream(len(part), iter([part]))
+            if item[1] == "BF16" and ".selector." not in item[0] and not item[0].endswith("_conv.weight"):
+                # The native loader takes the norms and conv bases as F32 (the GGUF stores them so);
+                # the selector and conv weights stay BF16.  Widening BF16 to F32 is exact.
+                raw = b"".join(part.chunks)
+                f32 = (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view("<f4").tobytes()
+                part = Stream(len(f32), iter([f32]))
+                add(item[0], 0, item[2], part)
+                continue
             add(item[0], M.TYPE_ID[item[1]], item[2], part)
     if a.dry_run:
         print(f"payload: {sum(t['bytes'] for t in table.values()) / 2**30:.3f} GiB")
