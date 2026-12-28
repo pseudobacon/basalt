@@ -55,6 +55,7 @@ private:
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
 #define PDL_LAUNCH 1
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -144,8 +145,14 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
             cfg.stream = stream;
             cfg.attrs = at;
             cfg.numAttrs = 1;
-            // an error stays for the caller's launch check
-            if (cudaLaunchKernelEx(&cfg, kernel, args...) == cudaSuccess) ++pdl_count();
+            if (const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, args...); e == cudaSuccess) {
+                ++pdl_count();
+            } else {
+                // Report here: the error would otherwise stay sticky and surface under the next check()'s name.
+                std::fprintf(stderr, "launch_pdl: kernel %p grid=(%u,%u,%u) block=(%u,%u,%u): %s\n",
+                             (const void*) kernel, grid.x, grid.y, grid.z, block.x, block.y, block.z,
+                             cudaGetErrorString(e));
+            }
             return;
         }
     }
